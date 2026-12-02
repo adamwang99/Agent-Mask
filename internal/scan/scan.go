@@ -104,6 +104,11 @@ type Options struct {
 	// scroll, not where the text was read: a check on the same frames would only repeat what
 	// the first scan saw.
 	Check bool
+	// Engine: who reads the text: "tesseract" (default), "paddle" (PaddleOCR) or "both" (each
+	// frame read by both, what either finds is hidden; misses least). Paddle needs PaddleCmd.
+	Engine string
+	// PaddleCmd starts one PaddleOCR helper (packs.Command("ocr", "serve") in Agent Recorder).
+	PaddleCmd func() (*exec.Cmd, error)
 }
 
 // Result of a scan.
@@ -140,8 +145,28 @@ func Video(video string, o Options) (*Result, error) {
 	if o.RefreshSec == 0 {
 		o.RefreshSec = 1
 	}
-	if err := ocr.AssertWorks(o.Lang); err != nil {
-		return nil, err
+	switch o.Engine {
+	case "":
+		o.Engine = "tesseract"
+	case "tesseract", "paddle", "both":
+	default:
+		return nil, fmt.Errorf("OCR engine %q: tesseract, paddle or both", o.Engine)
+	}
+	if o.Engine != "paddle" {
+		if err := ocr.AssertWorks(o.Lang); err != nil {
+			return nil, err
+		}
+	}
+	var paddle *ocr.Paddle
+	if o.Engine != "tesseract" {
+		if o.PaddleCmd == nil {
+			return nil, fmt.Errorf("OCR engine %s needs the ocr pack: agent-recorder packs install ocr", o.Engine)
+		}
+		var err error
+		if paddle, err = ocr.StartPaddle(max(1, o.Concurrency/2), o.PaddleCmd); err != nil {
+			return nil, err
+		}
+		defer paddle.Close()
 	}
 	info, err := media.Probe(video)
 	if err != nil {
@@ -204,13 +229,26 @@ func Video(video string, o Options) (*Result, error) {
 		defer wg.Done()
 		defer close(j.done)
 		defer func() { <-sem }()
-		var img []byte
+		zg, zw, zh := gray, w, h
 		if zoom == 2 {
-			img = ocr.PGM(Upscale2x(gray, w, h), 2*w, 2*h)
-		} else {
-			img = ocr.PGM(gray, w, h)
+			zg, zw, zh = Upscale2x(gray, w, h), 2*w, 2*h
 		}
-		for _, psm := range o.PSMs {
+		img := ocr.PGM(zg, zw, zh)
+		if paddle != nil {
+			words, err := paddle.Gray(zg, zw, zh)
+			if err != nil {
+				j.warns = append(j.warns, fmt.Sprintf("frame at %.1fs, PaddleOCR failed: %.160s", t, err.Error()))
+			} else {
+				j.runs++
+				j.words += len(words)
+				j.dets = append(j.dets, plan.DetectInRows(ocr.BuildRows(words, 0, 0), float64(zoom*w), float64(zoom*h), o.Kinds)...)
+			}
+		}
+		psms := o.PSMs
+		if o.Engine == "paddle" {
+			psms = nil
+		}
+		for _, psm := range psms {
 			words, err := ocr.Image(img, o.Lang, psm)
 			if err != nil {
 				msg := err.Error()
