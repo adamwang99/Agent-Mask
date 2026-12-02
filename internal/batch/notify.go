@@ -1,6 +1,11 @@
 package batch
 
 import (
+	_ "embed"
+
+	"github.com/adamwang99/agent-mask/internal/config"
+	"github.com/adamwang99/agent-mask/internal/toast"
+
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -70,7 +75,7 @@ func Notify(j *Job, secret string) []string {
 		}
 	}
 	if j.Options.Notify {
-		Desktop("Agent Mask", Summary(j))
+		Desktop("Agent Mask", Summary(j), j.Output)
 	}
 	return problems
 }
@@ -82,16 +87,30 @@ func shell(ctx context.Context, c string) *exec.Cmd {
 	return exec.CommandContext(ctx, "sh", "-c", c)
 }
 
-// Desktop shows a notice the OS's own way; best effort.
-func Desktop(title, text string) {
+//go:embed notify-icon.png
+var notifyIcon []byte
+
+// Desktop shows a notice the OS's own way; best effort. On Windows it is a Windows 11
+// notification under Agent Mask's own name and icon, with a button to the output folder
+// (it used to say "Windows PowerShell"); the old balloon is the fallback.
+func Desktop(title, text, folder string) {
 	switch runtime.GOOS {
 	case "darwin":
 		_ = exec.Command("osascript", "-e", fmt.Sprintf("display notification %q with title %q", text, title)).Run()
 	case "windows":
-		ps := `Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(8000, $env:AM_TITLE, $env:AM_TEXT, 'Info'); Start-Sleep -Seconds 9; $n.Dispose()`
-		cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
-		cmd.Env = append(os.Environ(), "AM_TITLE="+title, "AM_TEXT="+text)
-		_ = cmd.Start()
+		// Waited for (a second or two): the command line may exit right after, and a toast
+		// started in the background would then never show.
+		func() {
+			err := toast.Show(toast.App{ID: "AdamUsesAI.AgentMask", Name: "Agent Mask", Icon: notifyIcon, Dir: config.Dir()},
+				toast.Notice{Title: title, Text: text, Folder: folder, Button: "Open folder"})
+			if err == nil {
+				return
+			}
+			ps := `Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(8000, $env:AM_TITLE, $env:AM_TEXT, 'Info'); Start-Sleep -Seconds 9; $n.Dispose()`
+			cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
+			cmd.Env = append(os.Environ(), "AM_TITLE="+title, "AM_TEXT="+text)
+			_ = cmd.Start()
+		}()
 	default:
 		_ = exec.Command("notify-send", title, text).Run()
 	}
